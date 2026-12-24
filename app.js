@@ -1,8 +1,6 @@
 
-const PUBLIC_WS =
-  "wss://api.derivws.com/trading/v1/options/ws/public";
-
 const ACCOUNTS_URL = "/.netlify/functions/account";
+const OTP_URL = "/.netlify/functions/otp";
 
 let ws = null;
 let connected = false;
@@ -35,25 +33,20 @@ function selectedAccount() {
 function displaySelectedAccount() {
   const account = selectedAccount();
 
-  if (!account) {
-    $("accountType").textContent = "Not selected";
-    $("accountId").textContent = "Not available";
-    $("accountBalance").textContent = "0.00";
-    $("balance").textContent = "0.00";
-    return;
-  }
+  if (!account) return;
 
-  $("accountType").textContent = account.account_type || "Unknown";
+  $("accountType").textContent = account.account_type;
   $("accountId").textContent = account.account_id;
-  $("accountBalance").textContent =
+
+  const balance =
     `${Number(account.balance).toFixed(2)} ${account.currency || ""}`;
 
-  $("balance").textContent =
-    `${Number(account.balance).toFixed(2)} ${account.currency || ""}`;
+  $("accountBalance").textContent = balance;
+  $("balance").textContent = balance;
 }
 
 async function loadAccounts() {
-  $("accountStatus").textContent = "Loading Deriv accounts...";
+  $("accountStatus").textContent = "Loading accounts...";
   $("refreshAccountsBtn").disabled = true;
 
   try {
@@ -64,24 +57,21 @@ async function loadAccounts() {
       throw new Error(result.error || "Could not load accounts");
     }
 
-    if (!Array.isArray(result.accounts) || result.accounts.length === 0) {
-      throw new Error("No Deriv accounts were returned");
-    }
+    accounts = result.accounts || [];
 
-    accounts = result.accounts;
+    if (!accounts.length) {
+      throw new Error("No accounts found");
+    }
 
     const selector = $("accountSelect");
     selector.innerHTML = "";
 
     accounts.forEach(account => {
       const option = document.createElement("option");
+
       option.value = account.account_id;
-
-      const type = String(account.account_type || "Account").toUpperCase();
-      const balance = Number(account.balance).toFixed(2);
-
       option.textContent =
-        `${type} — ${balance} ${account.currency || ""}`;
+        `${account.account_type} — ${Number(account.balance).toFixed(2)} ${account.currency || ""}`;
 
       selector.appendChild(option);
     });
@@ -96,74 +86,135 @@ async function loadAccounts() {
 
     displaySelectedAccount();
     $("accountStatus").textContent = "Accounts loaded successfully.";
+
   } catch (error) {
     $("accountStatus").textContent = error.message;
-    $("accountSelect").innerHTML =
-      '<option value="">Could not load accounts</option>';
   } finally {
     $("refreshAccountsBtn").disabled = false;
   }
 }
 
-function connect() {
-  if (connected) return;
+async function connect() {
+  if (connected || !wsIsIdle()) return;
 
-  if (!selectedAccount()) {
+  const account = selectedAccount();
+
+  if (!account) {
     $("accountStatus").textContent = "Select an account first.";
     return;
   }
 
-  setStatus("Connecting to market...", "#facc15");
+  // Demo-only connection during testing.
+  if (!String(account.account_type).toLowerCase().includes("demo")) {
+    $("accountStatus").textContent =
+      "Please select your Demo account for testing.";
+    return;
+  }
 
-  ws = new WebSocket(PUBLIC_WS);
+  $("connectBtn").disabled = true;
+  setStatus("Authenticating Demo account...", "#facc15");
 
-  ws.onopen = () => {
-    connected = true;
+  try {
+    const response = await fetch(OTP_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        account_id: account.account_id
+      })
+    });
 
-    setStatus("Market Connected", "#22c55e");
+    const result = await response.json();
 
-    $("connectBtn").disabled = true;
-    $("runBtn").disabled = false;
-    $("stopBtn").disabled = false;
-
-    subscribeTicks();
-  };
-
-  ws.onmessage = (event) => {
-    const data = JSON.parse(event.data);
-
-    if (data.error) {
-      setStatus(data.error.message);
-      return;
+    if (!response.ok) {
+      throw new Error(result.error || "Authentication failed");
     }
 
-    if (data.msg_type === "tick") {
-      handleTick(data.tick);
+    if (!result.url) {
+      throw new Error("Deriv did not return a WebSocket URL.");
     }
 
-    if (data.msg_type === "tick" && data.subscription) {
-      subscriptionId = data.subscription.id;
-    }
-  };
+    setStatus("Connecting to Demo account...", "#facc15");
 
-  ws.onerror = () => {
-    setStatus("Connection error");
-  };
+    ws = new WebSocket(result.url);
 
-  ws.onclose = () => {
-    connected = false;
-    running = false;
-    subscriptionId = null;
+    ws.onopen = () => {
+      connected = true;
+      subscriptionId = null;
 
-    setStatus("Disconnected");
+      setStatus("Demo Account Connected", "#22c55e");
 
+      $("connectBtn").disabled = true;
+      $("runBtn").disabled = false;
+      $("stopBtn").disabled = false;
+
+      // Subscribe to the selected account's balance.
+      ws.send(JSON.stringify({
+        balance: 1,
+        subscribe: 1
+      }));
+
+      subscribeTicks();
+    };
+
+    ws.onmessage = (event) => {
+      const data = JSON.parse(event.data);
+
+      if (data.error) {
+        setStatus(data.error.message);
+        return;
+      }
+
+      if (data.msg_type === "balance") {
+        const balance = data.balance;
+
+        $("accountBalance").textContent =
+          `${Number(balance.balance).toFixed(2)} ${balance.currency}`;
+
+        $("balance").textContent =
+          `${Number(balance.balance).toFixed(2)} ${balance.currency}`;
+      }
+
+      if (data.msg_type === "tick") {
+        if (data.subscription) {
+          subscriptionId = data.subscription.id;
+        }
+
+        handleTick(data.tick);
+      }
+    };
+
+    ws.onerror = () => {
+      setStatus("WebSocket connection error");
+    };
+
+    ws.onclose = () => {
+      connected = false;
+      running = false;
+      subscriptionId = null;
+      ws = null;
+
+      setStatus("Disconnected");
+
+      $("connectBtn").disabled = false;
+      $("runBtn").disabled = true;
+      $("stopBtn").disabled = true;
+    };
+
+  } catch (error) {
+    setStatus(error.message);
     $("connectBtn").disabled = false;
-    $("runBtn").disabled = true;
-    $("stopBtn").disabled = true;
-  };
+  }
+}
+
+function wsIsIdle() {
+  return ws === null;
 }
 
 function subscribeTicks() {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+
   ws.send(JSON.stringify({
     ticks: $("volatility").value,
     subscribe: 1
@@ -272,7 +323,16 @@ $("resetBtn").addEventListener("click", resetBot);
 
 $("refreshAccountsBtn").addEventListener("click", loadAccounts);
 
-$("accountSelect").addEventListener("change", displaySelectedAccount);
+$("accountSelect").addEventListener("change", () => {
+  displaySelectedAccount();
+
+  if (connected && ws) {
+    running = false;
+    ws.close();
+    $("accountStatus").textContent =
+      "Account changed. Connect again to use the selected account.";
+  }
+});
 
 $("volatility").addEventListener("change", () => {
   if (!connected || !ws || ws.readyState !== WebSocket.OPEN) return;
@@ -281,6 +341,7 @@ $("volatility").addEventListener("change", () => {
     ws.send(JSON.stringify({
       forget: subscriptionId
     }));
+
     subscriptionId = null;
   }
 
