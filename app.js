@@ -1,4 +1,3 @@
-
 const ACCOUNTS_URL = "/.netlify/functions/account";
 const OTP_URL = "/.netlify/functions/otp";
 
@@ -15,13 +14,15 @@ let martingaleLevel = 0;
 let accounts = [];
 
 let tickSubscriptionId = null;
-let candleSubscriptionId = null;
 let balanceSubscriptionId = null;
 
 let nextRequestId = 1;
 let runGeneration = 0;
 
+// One-minute candle state
 let candleDirection = null;
+let currentCandleEpoch = null;
+let currentCandleOpen = null;
 
 // Trade-cycle state
 let entryDue = false;
@@ -146,6 +147,7 @@ async function loadAccounts() {
   }
 }
 
+// Connect to Deriv
 async function connect() {
   if (connected || ws !== null) return;
 
@@ -194,7 +196,6 @@ async function connect() {
       connected = true;
 
       tickSubscriptionId = null;
-      candleSubscriptionId = null;
       balanceSubscriptionId = null;
 
       setStatus("Demo Account Connected", "#22c55e");
@@ -233,7 +234,6 @@ async function connect() {
       running = false;
 
       tickSubscriptionId = null;
-      candleSubscriptionId = null;
       balanceSubscriptionId = null;
 
       ws = null;
@@ -264,27 +264,29 @@ function sendRequest(request) {
   ws.send(JSON.stringify(request));
 }
 
-// Subscribe to ticks and live one-minute candles.
+// Subscribe to live ticks and request the current one-minute candle.
 function subscribeMarketData() {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
 
   const symbol = $("volatility").value;
 
+  // Request the latest one-minute candle.
+  sendRequest({
+    ticks_history: symbol,
+    end: "latest",
+    count: 1,
+    style: "candles",
+    granularity: 60
+  });
+
+  // Subscribe to live ticks.
   sendRequest({
     ticks: symbol,
     subscribe: 1
   });
-
-  sendRequest({
-    ticks_history: symbol,
-    end: "latest",
-    count: 2,
-    style: "candles",
-    granularity: 60,
-    subscribe: 1
-  });
 }
 
+// Process incoming Deriv messages.
 function handleMessage(data) {
   if (data.error) {
     handleRequestError(data);
@@ -314,21 +316,9 @@ function handleMessage(data) {
   }
 
   if (data.msg_type === "candles") {
-    if (data.subscription) {
-      candleSubscriptionId = data.subscription.id;
-    }
-
     if (data.candles && data.candles.length) {
       updateCandle(data.candles[data.candles.length - 1]);
     }
-  }
-
-  if (data.msg_type === "ohlc") {
-    if (data.subscription) {
-      candleSubscriptionId = data.subscription.id;
-    }
-
-    updateCandle(data.ohlc);
   }
 
   if (data.msg_type === "proposal") {
@@ -344,6 +334,7 @@ function handleMessage(data) {
   }
 }
 
+// Handle Deriv request errors.
 function handleRequestError(data) {
   const reqId = data.req_id;
   const message = data.error.message || "Unknown Deriv error";
@@ -377,36 +368,98 @@ function handleRequestError(data) {
   console.error("Deriv API error:", data.error);
 }
 
-// Read the live one-minute candle.
+// Process a candle received from Deriv history.
 function updateCandle(candle) {
   if (!candle) return;
 
   const open = Number(candle.open);
   const close = Number(candle.close);
+  const epoch = Number(candle.epoch);
 
-  if (!Number.isFinite(open) || !Number.isFinite(close)) {
+  if (
+    !Number.isFinite(open) ||
+    !Number.isFinite(close) ||
+    !Number.isFinite(epoch)
+  ) {
     return;
   }
 
-  if (close > open) {
+  const minute = Math.floor(epoch / 60) * 60;
+
+  // Do not replace a newer candle with older history.
+  if (
+    currentCandleEpoch !== null &&
+    minute < currentCandleEpoch
+  ) {
+    return;
+  }
+
+  currentCandleEpoch = minute;
+  currentCandleOpen = open;
+
+  setCandleDirection(close);
+}
+
+// Determine green or red from the candle opening price.
+function setCandleDirection(price) {
+  if (currentCandleOpen === null) return;
+
+  if (price > currentCandleOpen) {
     candleDirection = "CALL";
 
     $("candleDirection").textContent = "GREEN — RISE";
     $("candleDirection").style.color = "#22c55e";
 
-  } else if (close < open) {
+  } else if (price < currentCandleOpen) {
     candleDirection = "PUT";
 
     $("candleDirection").textContent = "RED — FALL";
     $("candleDirection").style.color = "#ef4444";
+
+  } else {
+    candleDirection = null;
+
+    $("candleDirection").textContent = "NEUTRAL";
+    $("candleDirection").style.color = "#facc15";
+  }
+}
+
+// Calculate the candle colour from every live tick.
+function updateCandleFromTick(tick) {
+  const epoch = Number(tick.epoch);
+  const price = Number(tick.quote);
+
+  if (!Number.isFinite(epoch) || !Number.isFinite(price)) return;
+
+  const minute = Math.floor(epoch / 60) * 60;
+
+  // Start a new candle when the minute changes.
+  if (
+    currentCandleEpoch === null ||
+    minute > currentCandleEpoch
+  ) {
+    currentCandleEpoch = minute;
+    currentCandleOpen = price;
+    candleDirection = null;
+
+    $("candleDirection").textContent = "NEUTRAL";
+    $("candleDirection").style.color = "#facc15";
   }
 
-  // If open equals close, retain the last valid direction.
+  // Ignore ticks belonging to an older minute.
+  if (minute < currentCandleEpoch) return;
+
+  setCandleDirection(price);
 }
 
 // Handle every incoming market tick.
 function handleTick(tick) {
   currentTick = Number(tick.quote);
+
+  if (!Number.isFinite(currentTick)) return;
+
+  // Update candle direction before considering a trade.
+  updateCandleFromTick(tick);
 
   $("tick").textContent = currentTick;
 
@@ -439,13 +492,13 @@ function handleTick(tick) {
 
   if (!running) return;
 
-  // Compare the tick after the trade's recorded entry quote.
+  // Compare the next tick with the recorded entry quote.
   if (activeTrade) {
     evaluateTrade(currentTick);
     return;
   }
 
-  // Enter on the next available tick after a predicted loss.
+  // Place the next trade when it is due.
   if (entryDue && !tradeRequestPending) {
     attemptEntry();
   }
@@ -487,7 +540,7 @@ function evaluateTrade(nextTick) {
     return;
   }
 
-  // Predicted loss: prepare the next stake.
+  // Predicted loss: increase the stake.
   const multiplier = Number($("martingale").value);
 
   currentStake = Number(
@@ -506,6 +559,7 @@ function evaluateTrade(nextTick) {
   );
 }
 
+// Stop after a predicted win.
 function stopAfterPredictedWin() {
   running = false;
   runGeneration++;
@@ -531,19 +585,21 @@ function stopAfterPredictedWin() {
   );
 }
 
-// Start a trade using the latest candle direction.
+// Request a trade using the latest candle direction.
 function attemptEntry() {
   if (!running || !connected || tradeRequestPending) return;
 
   if (!candleDirection) {
-    setStatus("Waiting for a valid candle direction.", "#facc15");
+    setStatus("Waiting for green or red candle direction.", "#facc15");
     return;
   }
 
   const account = selectedAccount();
 
-  if (!account ||
-      !String(account.account_type).toLowerCase().includes("demo")) {
+  if (
+    !account ||
+    !String(account.account_type).toLowerCase().includes("demo")
+  ) {
     running = false;
     setStatus("Select your Demo account first.");
     return;
@@ -565,7 +621,8 @@ function attemptEntry() {
   pendingProposals.set(requestId, {
     stake,
     direction,
-    generation
+    generation,
+    requestedAtTick: currentTick
   });
 
   try {
@@ -600,6 +657,7 @@ function attemptEntry() {
   }
 }
 
+// Handle proposal response.
 function handleProposal(data) {
   const proposal = data.proposal;
   const request = pendingProposals.get(data.req_id);
@@ -640,6 +698,7 @@ function handleProposal(data) {
   }
 }
 
+// Handle successful purchase.
 function handleBuy(data) {
   const request = pendingBuys.get(data.req_id);
   pendingBuys.delete(data.req_id);
@@ -673,7 +732,7 @@ function handleBuy(data) {
     "#22c55e"
   );
 
-  // Only create a comparison cycle for the current run.
+  // Start the local comparison cycle for this run.
   if (running && request && request.generation === runGeneration) {
     activeTrade = {
       contractId,
@@ -690,6 +749,7 @@ function handleBuy(data) {
   watchContract(contractId);
 }
 
+// Monitor actual Deriv contract results.
 function watchContract(contractId) {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
 
@@ -710,7 +770,7 @@ function watchContract(contractId) {
   }
 }
 
-// Actual Deriv results are still monitored for statistics.
+// Update actual results and statistics.
 function handleContractUpdate(data) {
   const contract = data.proposal_open_contract;
 
@@ -764,16 +824,21 @@ function handleContractUpdate(data) {
 
     openContracts.delete(contractId);
 
-    // Actual accumulated profit can also trigger the take-profit limit.
+    // Stop if the accumulated actual profit reaches the target.
     const target = Number($("takeProfit").value);
 
-    if (running && Number.isFinite(target) &&
-        target > 0 && totalProfit >= target) {
+    if (
+      running &&
+      Number.isFinite(target) &&
+      target > 0 &&
+      totalProfit >= target
+    ) {
       stopAtTakeProfit();
     }
   }
 }
 
+// Take-profit stop.
 function stopAtTakeProfit() {
   running = false;
   runGeneration++;
@@ -797,6 +862,7 @@ function stopAtTakeProfit() {
   );
 }
 
+// Start bot manually.
 function runBot() {
   if (!connected || running) return;
 
@@ -807,8 +873,10 @@ function runBot() {
 
   const account = selectedAccount();
 
-  if (!account ||
-      !String(account.account_type).toLowerCase().includes("demo")) {
+  if (
+    !account ||
+    !String(account.account_type).toLowerCase().includes("demo")
+  ) {
     setStatus("Select your Demo account first.");
     return;
   }
@@ -854,8 +922,14 @@ function runBot() {
     `Bot started. Take profit: ${target.toFixed(2)}.`,
     "#22c55e"
   );
+
+  // If market data has already arrived, don't wait for another tick.
+  if (currentTick !== null && candleDirection !== null) {
+    attemptEntry();
+  }
 }
 
+// Manual stop.
 function stopBot() {
   running = false;
   runGeneration++;
@@ -870,12 +944,17 @@ function stopBot() {
   addHistory("Bot stopped manually.", "#facc15");
 }
 
+// Reset bot statistics and display.
 function resetBot() {
   running = false;
   runGeneration++;
 
   entryDue = false;
   activeTrade = null;
+
+  tradeRequestPending = false;
+  pendingProposals.clear();
+  pendingBuys.clear();
 
   currentStake = Number($("stake").value);
   martingaleLevel = 0;
@@ -891,10 +970,13 @@ function resetBot() {
   $("tick").textContent = "0";
   $("prevTick").textContent = "0";
   $("movement").textContent = "Waiting";
+
   $("candleDirection").textContent = "Waiting";
   $("candleDirection").style.color = "#ffffff";
 
   candleDirection = null;
+  currentCandleEpoch = null;
+  currentCandleOpen = null;
 
   if ($("history")) {
     $("history").innerHTML = "";
@@ -927,6 +1009,7 @@ $("accountSelect").addEventListener("change", () => {
   }
 });
 
+// Change volatility index.
 $("volatility").addEventListener("change", () => {
   if (!connected || !ws || ws.readyState !== WebSocket.OPEN) return;
 
@@ -935,29 +1018,34 @@ $("volatility").addEventListener("change", () => {
 
   entryDue = false;
   activeTrade = null;
+  tradeRequestPending = false;
+
+  pendingProposals.clear();
+  pendingBuys.clear();
 
   if (tickSubscriptionId) {
     sendRequest({ forget: tickSubscriptionId });
     tickSubscriptionId = null;
   }
 
-  if (candleSubscriptionId) {
-    sendRequest({ forget: candleSubscriptionId });
-    candleSubscriptionId = null;
-  }
-
   previousTick = null;
   currentTick = null;
+
   candleDirection = null;
+  currentCandleEpoch = null;
+  currentCandleOpen = null;
 
   $("tick").textContent = "0";
   $("prevTick").textContent = "0";
+  $("movement").textContent = "Waiting";
+
   $("candleDirection").textContent = "Waiting";
+  $("candleDirection").style.color = "#ffffff";
 
   subscribeMarketData();
 
   setStatus(
-    "Index changed. Press Run when market data is ready.",
+    "Index changed. Waiting for market data. Press Run when ready.",
     "#facc15"
   );
 });
