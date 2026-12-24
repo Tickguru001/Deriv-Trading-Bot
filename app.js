@@ -6,17 +6,27 @@ const OTP_URL = "/.netlify/functions/otp";
 let ws = null;
 let connected = false;
 let running = false;
+
 let previousTick = null;
 let currentTick = null;
+
 let currentStake = 0.35;
 let martingaleLevel = 0;
 let accounts = [];
 
 let tickSubscriptionId = null;
+let candleSubscriptionId = null;
 let balanceSubscriptionId = null;
 
 let nextRequestId = 1;
 let runGeneration = 0;
+
+let candleDirection = null;
+
+// Trade-cycle state
+let entryDue = false;
+let tradeRequestPending = false;
+let activeTrade = null;
 
 const pendingProposals = new Map();
 const pendingBuys = new Map();
@@ -136,12 +146,8 @@ async function loadAccounts() {
   }
 }
 
-function wsIsIdle() {
-  return ws === null;
-}
-
 async function connect() {
-  if (connected || !wsIsIdle()) return;
+  if (connected || ws !== null) return;
 
   const account = selectedAccount();
 
@@ -150,7 +156,6 @@ async function connect() {
     return;
   }
 
-  // Real accounts are disabled during testing.
   if (!String(account.account_type).toLowerCase().includes("demo")) {
     $("accountStatus").textContent =
       "Real accounts are disabled. Select Demo for testing.";
@@ -187,7 +192,9 @@ async function connect() {
 
     ws.onopen = () => {
       connected = true;
+
       tickSubscriptionId = null;
+      candleSubscriptionId = null;
       balanceSubscriptionId = null;
 
       setStatus("Demo Account Connected", "#22c55e");
@@ -196,12 +203,12 @@ async function connect() {
       $("runBtn").disabled = false;
       $("stopBtn").disabled = false;
 
-      ws.send(JSON.stringify({
+      sendRequest({
         balance: 1,
         subscribe: 1
-      }));
+      });
 
-      subscribeTicks();
+      subscribeMarketData();
     };
 
     ws.onmessage = (event) => {
@@ -224,11 +231,17 @@ async function connect() {
     ws.onclose = () => {
       connected = false;
       running = false;
-      tickSubscriptionId = null;
-      balanceSubscriptionId = null;
-      ws = null;
 
+      tickSubscriptionId = null;
+      candleSubscriptionId = null;
+      balanceSubscriptionId = null;
+
+      ws = null;
       runGeneration++;
+
+      tradeRequestPending = false;
+      entryDue = false;
+      activeTrade = null;
 
       setStatus("Disconnected");
 
@@ -243,21 +256,33 @@ async function connect() {
   }
 }
 
-function subscribeTicks() {
-  if (!ws || ws.readyState !== WebSocket.OPEN) return;
-
-  ws.send(JSON.stringify({
-    ticks: $("volatility").value,
-    subscribe: 1
-  }));
-}
-
 function sendRequest(request) {
   if (!ws || ws.readyState !== WebSocket.OPEN) {
     throw new Error("Deriv WebSocket is not connected.");
   }
 
   ws.send(JSON.stringify(request));
+}
+
+// Subscribe to ticks and live one-minute candles.
+function subscribeMarketData() {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+
+  const symbol = $("volatility").value;
+
+  sendRequest({
+    ticks: symbol,
+    subscribe: 1
+  });
+
+  sendRequest({
+    ticks_history: symbol,
+    end: "latest",
+    count: 2,
+    style: "candles",
+    granularity: 60,
+    subscribe: 1
+  });
 }
 
 function handleMessage(data) {
@@ -288,6 +313,24 @@ function handleMessage(data) {
     handleTick(data.tick);
   }
 
+  if (data.msg_type === "candles") {
+    if (data.subscription) {
+      candleSubscriptionId = data.subscription.id;
+    }
+
+    if (data.candles && data.candles.length) {
+      updateCandle(data.candles[data.candles.length - 1]);
+    }
+  }
+
+  if (data.msg_type === "ohlc") {
+    if (data.subscription) {
+      candleSubscriptionId = data.subscription.id;
+    }
+
+    updateCandle(data.ohlc);
+  }
+
   if (data.msg_type === "proposal") {
     handleProposal(data);
   }
@@ -305,16 +348,27 @@ function handleRequestError(data) {
   const reqId = data.req_id;
   const message = data.error.message || "Unknown Deriv error";
 
+  const failedProposal = pendingProposals.get(reqId);
+  const failedBuy = pendingBuys.get(reqId);
+
   if (pendingProposals.has(reqId)) {
     pendingProposals.delete(reqId);
+    tradeRequestPending = false;
   }
 
   if (pendingBuys.has(reqId)) {
     pendingBuys.delete(reqId);
+    tradeRequestPending = false;
   }
 
   if (monitorRequests.has(reqId)) {
     monitorRequests.delete(reqId);
+  }
+
+  if (failedProposal || failedBuy) {
+    if (running) {
+      entryDue = true;
+    }
   }
 
   setStatus("Deriv error: " + message);
@@ -323,6 +377,34 @@ function handleRequestError(data) {
   console.error("Deriv API error:", data.error);
 }
 
+// Read the live one-minute candle.
+function updateCandle(candle) {
+  if (!candle) return;
+
+  const open = Number(candle.open);
+  const close = Number(candle.close);
+
+  if (!Number.isFinite(open) || !Number.isFinite(close)) {
+    return;
+  }
+
+  if (close > open) {
+    candleDirection = "CALL";
+
+    $("candleDirection").textContent = "GREEN — RISE";
+    $("candleDirection").style.color = "#22c55e";
+
+  } else if (close < open) {
+    candleDirection = "PUT";
+
+    $("candleDirection").textContent = "RED — FALL";
+    $("candleDirection").style.color = "#ef4444";
+  }
+
+  // If open equals close, retain the last valid direction.
+}
+
+// Handle every incoming market tick.
 function handleTick(tick) {
   currentTick = Number(tick.quote);
 
@@ -332,10 +414,8 @@ function handleTick(tick) {
     previousTick = currentTick;
     $("prevTick").textContent = currentTick;
 
-    // If Run was pressed before the first tick arrived,
-    // use this first tick for the first trade.
-    if (running) {
-      requestTrade();
+    if (running && entryDue) {
+      attemptEntry();
     }
 
     return;
@@ -355,104 +435,168 @@ function handleTick(tick) {
     $("movement").textContent = "UNCHANGED";
   }
 
-  if (running) {
-    evaluateMovement(movement);
-  }
-
   previousTick = currentTick;
-}
 
-function evaluateMovement(movement) {
-  const direction = $("tradeType").value;
+  if (!running) return;
 
-  // Rise stops when the next tick is higher.
-  // Fall stops when the next tick is lower.
-  const favourable =
-    (direction === "CALL" && movement > 0) ||
-    (direction === "PUT" && movement < 0);
-
-  if (favourable) {
-    running = false;
-    runGeneration++;
-
-    currentStake = Number($("stake").value);
-    martingaleLevel = 0;
-
-    updateDisplay();
-
-    $("movement").textContent +=
-      " — STOPPED. Waiting for manual Run.";
-
-    setStatus("Stopped after favourable movement.", "#facc15");
-    addHistory("Bot stopped. Waiting for manual Run.", "#facc15");
-
+  // Compare the tick after the trade's recorded entry quote.
+  if (activeTrade) {
+    evaluateTrade(currentTick);
     return;
   }
 
-  // Against direction or unchanged:
-  // submit another trade on this tick.
-  requestTrade();
+  // Enter on the next available tick after a predicted loss.
+  if (entryDue && !tradeRequestPending) {
+    attemptEntry();
+  }
 }
 
-function requestTrade() {
-  if (!running || !connected) return;
+// Compare the next tick with the stored entry quote.
+function evaluateTrade(nextTick) {
+  if (!activeTrade || !running) return;
+
+  const entryPrice = activeTrade.entryPrice;
+  const direction = activeTrade.direction;
+
+  let predictedWin = false;
+
+  if (direction === "CALL" && nextTick > entryPrice) {
+    predictedWin = true;
+  }
+
+  if (direction === "PUT" && nextTick < entryPrice) {
+    predictedWin = true;
+  }
+
+  const movement =
+    nextTick > entryPrice ? "UP" :
+    nextTick < entryPrice ? "DOWN" : "UNCHANGED";
+
+  const tradeDirection =
+    direction === "CALL" ? "RISE" : "FALL";
+
+  addHistory(
+    `${tradeDirection} comparison: ${entryPrice} → ${nextTick} (${movement})`,
+    predictedWin ? "#22c55e" : "#ef4444"
+  );
+
+  activeTrade = null;
+
+  if (predictedWin) {
+    stopAfterPredictedWin();
+    return;
+  }
+
+  // Predicted loss: prepare the next stake.
+  const multiplier = Number($("martingale").value);
+
+  currentStake = Number(
+    (currentStake * multiplier).toFixed(2)
+  );
+
+  martingaleLevel++;
+
+  updateDisplay();
+
+  entryDue = true;
+
+  setStatus(
+    `Predicted loss. Next stake: ${currentStake.toFixed(2)}`,
+    "#facc15"
+  );
+}
+
+function stopAfterPredictedWin() {
+  running = false;
+  runGeneration++;
+
+  entryDue = false;
+  activeTrade = null;
+
+  currentStake = Number($("stake").value);
+  martingaleLevel = 0;
+
+  updateDisplay();
+
+  $("movement").textContent = "Win — stopped";
+
+  setStatus(
+    "Predicted win. Bot stopped. Press Run to restart.",
+    "#22c55e"
+  );
+
+  addHistory(
+    "Predicted win. Stake reset. Waiting for manual Run.",
+    "#22c55e"
+  );
+}
+
+// Start a trade using the latest candle direction.
+function attemptEntry() {
+  if (!running || !connected || tradeRequestPending) return;
+
+  if (!candleDirection) {
+    setStatus("Waiting for a valid candle direction.", "#facc15");
+    return;
+  }
 
   const account = selectedAccount();
 
-  if (!account) {
-    setStatus("No selected account.");
-    return;
-  }
-
-  if (!String(account.account_type).toLowerCase().includes("demo")) {
+  if (!account ||
+      !String(account.account_type).toLowerCase().includes("demo")) {
     running = false;
-    setStatus("Real account trading is disabled.");
+    setStatus("Select your Demo account first.");
     return;
   }
 
-  const stakeForThisTrade = currentStake;
+  const stake = Number(currentStake.toFixed(2));
+  const direction = candleDirection;
+  const generation = runGeneration;
   const requestId = nextRequestId++;
 
-  const requestGeneration = runGeneration;
+  if (!Number.isFinite(stake) || stake <= 0) {
+    setStatus("Invalid stake amount.");
+    return;
+  }
 
-  const request = {
-    proposal: 1,
-    amount: Number(stakeForThisTrade.toFixed(2)),
-    basis: "stake",
-    contract_type: $("tradeType").value,
-    currency: account.currency,
-    duration: 1,
-    duration_unit: "t",
-    underlying_symbol: $("volatility").value,
-    req_id: requestId
-  };
+  tradeRequestPending = true;
+  entryDue = false;
 
   pendingProposals.set(requestId, {
-    stake: stakeForThisTrade,
-    generation: requestGeneration,
-    tick: currentTick
+    stake,
+    direction,
+    generation
   });
 
   try {
-    sendRequest(request);
+    sendRequest({
+      proposal: 1,
+      amount: stake,
+      basis: "stake",
+      contract_type: direction,
+      currency: account.currency,
+      duration: 1,
+      duration_unit: "t",
+      underlying_symbol: $("volatility").value,
+      req_id: requestId
+    });
 
     addHistory(
-      `Requesting ${request.contract_type} trade — Stake: ${stakeForThisTrade.toFixed(2)}`,
+      `Requesting ${direction === "CALL" ? "RISE" : "FALL"} — Stake: ${stake.toFixed(2)}`,
       "#60a5fa"
     );
 
-    // Advance the martingale for the next eligible tick.
-    const multiplier = Number($("martingale").value);
-
-    currentStake *= multiplier;
-    martingaleLevel++;
-
-    updateDisplay();
+    setStatus(
+      `Requesting ${direction === "CALL" ? "Rise" : "Fall"} trade...`,
+      "#60a5fa"
+    );
 
   } catch (error) {
     pendingProposals.delete(requestId);
+    tradeRequestPending = false;
+    entryDue = true;
+
     setStatus(error.message);
-    addHistory(error.message, "#ef4444");
   }
 }
 
@@ -464,24 +608,21 @@ function handleProposal(data) {
 
   pendingProposals.delete(data.req_id);
 
-  // Never buy a delayed proposal after the bot has stopped
-  // or after a new manual Run has started.
   if (!running || request.generation !== runGeneration) {
+    tradeRequestPending = false;
     return;
   }
 
   if (!proposal || !proposal.id) {
+    tradeRequestPending = false;
+    entryDue = true;
     setStatus("Deriv returned an invalid proposal.");
     return;
   }
 
   const buyRequestId = nextRequestId++;
 
-  pendingBuys.set(buyRequestId, {
-    generation: request.generation,
-    stake: request.stake,
-    tick: request.tick
-  });
+  pendingBuys.set(buyRequestId, request);
 
   try {
     sendRequest({
@@ -492,8 +633,10 @@ function handleProposal(data) {
 
   } catch (error) {
     pendingBuys.delete(buyRequestId);
+    tradeRequestPending = false;
+    entryDue = true;
+
     setStatus(error.message);
-    addHistory(error.message, "#ef4444");
   }
 }
 
@@ -501,11 +644,17 @@ function handleBuy(data) {
   const request = pendingBuys.get(data.req_id);
   pendingBuys.delete(data.req_id);
 
-  if (!data.buy) return;
+  tradeRequestPending = false;
+
+  if (!data.buy) {
+    if (running) entryDue = true;
+    return;
+  }
 
   const contractId = data.buy.contract_id;
 
   if (!contractId) {
+    if (running) entryDue = true;
     setStatus("Buy response did not contain a contract ID.");
     return;
   }
@@ -524,10 +673,19 @@ function handleBuy(data) {
     "#22c55e"
   );
 
-  setStatus(
-    `Trade purchased successfully. Contract ${contractId}`,
-    "#22c55e"
-  );
+  // Only create a comparison cycle for the current run.
+  if (running && request && request.generation === runGeneration) {
+    activeTrade = {
+      contractId,
+      direction: request.direction,
+      entryPrice: currentTick
+    };
+
+    setStatus(
+      `${request.direction === "CALL" ? "Rise" : "Fall"} purchased. Watching next tick.`,
+      "#22c55e"
+    );
+  }
 
   watchContract(contractId);
 }
@@ -552,6 +710,7 @@ function watchContract(contractId) {
   }
 }
 
+// Actual Deriv results are still monitored for statistics.
 function handleContractUpdate(data) {
   const contract = data.proposal_open_contract;
 
@@ -577,23 +736,20 @@ function handleContractUpdate(data) {
 
     if (profit > 0) {
       wins++;
-    } else {
+    } else if (profit < 0) {
       losses++;
     }
 
     updateStatistics();
 
     const resultText =
-      profit > 0 ? "WON" : "LOST";
+      profit > 0 ? "WON" :
+      profit < 0 ? "LOST" : "BREAKEVEN";
 
     addHistory(
-      `Contract ${contractId} ${resultText} — Profit: ${profit.toFixed(2)}`,
-      profit > 0 ? "#22c55e" : "#ef4444"
-    );
-
-    setStatus(
-      `Contract ${contractId} settled. ${resultText}`,
-      profit > 0 ? "#22c55e" : "#facc15"
+      `Actual contract ${contractId}: ${resultText} — Profit: ${profit.toFixed(2)}`,
+      profit > 0 ? "#22c55e" :
+      profit < 0 ? "#ef4444" : "#facc15"
     );
 
     if (savedContract.subscriptionId) {
@@ -607,11 +763,47 @@ function handleContractUpdate(data) {
     }
 
     openContracts.delete(contractId);
+
+    // Actual accumulated profit can also trigger the take-profit limit.
+    const target = Number($("takeProfit").value);
+
+    if (running && Number.isFinite(target) &&
+        target > 0 && totalProfit >= target) {
+      stopAtTakeProfit();
+    }
   }
+}
+
+function stopAtTakeProfit() {
+  running = false;
+  runGeneration++;
+
+  entryDue = false;
+  activeTrade = null;
+
+  currentStake = Number($("stake").value);
+  martingaleLevel = 0;
+
+  updateDisplay();
+
+  setStatus(
+    "Take-profit target reached. Waiting for manual Run.",
+    "#22c55e"
+  );
+
+  addHistory(
+    "Take-profit reached. Bot stopped and stake reset.",
+    "#22c55e"
+  );
 }
 
 function runBot() {
   if (!connected || running) return;
+
+  if (tradeRequestPending || activeTrade) {
+    setStatus("A previous trade is still being processed.");
+    return;
+  }
 
   const account = selectedAccount();
 
@@ -621,26 +813,59 @@ function runBot() {
     return;
   }
 
+  const stake = Number($("stake").value);
+  const multiplier = Number($("martingale").value);
+  const target = Number($("takeProfit").value);
+
+  if (!Number.isFinite(stake) || stake < 0.35) {
+    setStatus("Initial stake must be at least 0.35.");
+    return;
+  }
+
+  if (!Number.isFinite(multiplier) || multiplier < 1) {
+    setStatus("Enter a valid martingale multiplier.");
+    return;
+  }
+
+  if (!Number.isFinite(target) || target <= 0) {
+    setStatus("Enter a valid take-profit target.");
+    return;
+  }
+
   runGeneration++;
   running = true;
 
-  currentStake = Number($("stake").value);
+  currentStake = stake;
   martingaleLevel = 0;
+
+  activeTrade = null;
+  entryDue = true;
 
   updateDisplay();
 
-  $("movement").textContent = "Waiting for next tick...";
-  setStatus("Bot running — waiting for next tick.", "#22c55e");
+  $("movement").textContent = "Waiting for entry tick...";
 
-  addHistory("Bot started. Waiting for next tick.", "#22c55e");
+  setStatus(
+    "Bot running — waiting for candle direction and next tick.",
+    "#22c55e"
+  );
+
+  addHistory(
+    `Bot started. Take profit: ${target.toFixed(2)}.`,
+    "#22c55e"
+  );
 }
 
 function stopBot() {
   running = false;
   runGeneration++;
 
-  $("movement").textContent = "Stopped manually";
+  entryDue = false;
+  activeTrade = null;
+
   setStatus("Bot stopped manually.", "#facc15");
+
+  $("movement").textContent = "Stopped manually";
 
   addHistory("Bot stopped manually.", "#facc15");
 }
@@ -648,6 +873,9 @@ function stopBot() {
 function resetBot() {
   running = false;
   runGeneration++;
+
+  entryDue = false;
+  activeTrade = null;
 
   currentStake = Number($("stake").value);
   martingaleLevel = 0;
@@ -663,6 +891,10 @@ function resetBot() {
   $("tick").textContent = "0";
   $("prevTick").textContent = "0";
   $("movement").textContent = "Waiting";
+  $("candleDirection").textContent = "Waiting";
+  $("candleDirection").style.color = "#ffffff";
+
+  candleDirection = null;
 
   if ($("history")) {
     $("history").innerHTML = "";
@@ -698,16 +930,36 @@ $("accountSelect").addEventListener("change", () => {
 $("volatility").addEventListener("change", () => {
   if (!connected || !ws || ws.readyState !== WebSocket.OPEN) return;
 
-  if (tickSubscriptionId) {
-    sendRequest({
-      forget: tickSubscriptionId
-    });
+  running = false;
+  runGeneration++;
 
+  entryDue = false;
+  activeTrade = null;
+
+  if (tickSubscriptionId) {
+    sendRequest({ forget: tickSubscriptionId });
     tickSubscriptionId = null;
   }
 
+  if (candleSubscriptionId) {
+    sendRequest({ forget: candleSubscriptionId });
+    candleSubscriptionId = null;
+  }
+
   previousTick = null;
-  subscribeTicks();
+  currentTick = null;
+  candleDirection = null;
+
+  $("tick").textContent = "0";
+  $("prevTick").textContent = "0";
+  $("candleDirection").textContent = "Waiting";
+
+  subscribeMarketData();
+
+  setStatus(
+    "Index changed. Press Run when market data is ready.",
+    "#facc15"
+  );
 });
 
 // Initial setup
